@@ -4,8 +4,8 @@ from mautrix.util.config import BaseProxyConfig, ConfigUpdateHelper
 from maubot import Plugin, MessageEvent
 from maubot.handlers import command
 
+import asyncio
 # not necessary, as it's imported by maubot already
-#import asyncio
 #import aiohttp
 import json
 
@@ -36,15 +36,25 @@ class FinanceBot(Plugin):
             backends.append("fmp")
         return backends
 
+    def _strip_av_key(self, text: str) -> str:
+        api_key = self.config['alphavantageKey']
+        return text.replace(api_key, "[API KEY]") if api_key else text
+
+    @staticmethod
+    def _to_float(value, default: float = 0) -> float:
+        """Convert an API value to float, tolerating values like "None" or "-"."""
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return default
+
     async def _fetch_alphavantage_data(self, ticker: str) -> Optional[dict]:
         """Fetch stock data from Alpha Vantage API."""
         try:
-            overview_url = f'https://www.alphavantage.co/query?function=OVERVIEW&symbol={ticker}&apikey={self.config["alphavantageKey"]}'
             quote_url = f'https://www.alphavantage.co/query?function=GLOBAL_QUOTE&symbol={ticker}&apikey={self.config["alphavantageKey"]}'
-            
-            overview_response = await self.http.get(overview_url)
-            overview_json = await overview_response.json()
-            
+            overview_url = f'https://www.alphavantage.co/query?function=OVERVIEW&symbol={ticker}&apikey={self.config["alphavantageKey"]}'
+
+            # The quote is required; fetch it first so it isn't the request that trips the burst limit
             quote_response = await self.http.get(quote_url)
             quote_json = await quote_response.json()
 
@@ -53,21 +63,25 @@ class FinanceBot(Plugin):
                 return None
 
             if "Information" in quote_json:
-                info = quote_json["Information"]
-                api_key = self.config['alphavantageKey']
-                if api_key in info:
-                    info = info.replace(api_key, "[API KEY]")
-                self.log.warning(f"Alpha Vantage info: {info}")
+                self.log.warning(f"Alpha Vantage info: {self._strip_av_key(quote_json['Information'])}")
                 return None
 
-            if "Error Message" in overview_json:
-                self.log.warning(f"Alpha Vantage overview error: {overview_json['Error Message']}")
+            quote = quote_json.get('Global Quote')
+            if not quote:
+                self.log.warning(f"Alpha Vantage returned no quote for {ticker}")
                 return None
 
-            if 'Global Quote' not in quote_json:
-                return None
+            # The overview is optional (premium-only on free keys). The free tier allows
+            # 1 request per second, so wait before making the second call.
+            await asyncio.sleep(1.1)
+            overview_response = await self.http.get(overview_url)
+            overview_json = await overview_response.json()
 
-            quote = quote_json['Global Quote']
+            if "Error Message" in overview_json or "Information" in overview_json:
+                info = overview_json.get("Error Message") or overview_json.get("Information")
+                self.log.info(f"Alpha Vantage overview unavailable, using quote only: {self._strip_av_key(info)}")
+                overview_json = {}
+
             return {
                 'current_price': float(quote['05. price']),
                 'open_price': float(quote['02. open']),
@@ -76,14 +90,33 @@ class FinanceBot(Plugin):
                 'change_percent': quote['10. change percent'],
                 'company_name': overview_json.get('Name', ticker),
                 'sector': overview_json.get('Sector', 'N/A'),
-                'market_cap': float(overview_json.get('MarketCapitalization', 0)),
+                'market_cap': self._to_float(overview_json.get('MarketCapitalization')),
                 'pe_ratio': overview_json.get('PERatio', 'N/A'),
-                'high_52w': float(overview_json.get('52WeekHigh', 0)),
-                'low_52w': float(overview_json.get('52WeekLow', 0))
+                'high_52w': self._to_float(overview_json.get('52WeekHigh')),
+                'low_52w': self._to_float(overview_json.get('52WeekLow'))
             }
         except Exception as e:
             self.log.exception(f"Alpha Vantage exception: {e}")
             return None
+
+    async def _get_fmp_json(self, url: str, name: str):
+        """GET an FMP endpoint and return parsed JSON, or None after logging the reason."""
+        response = await self.http.get(url)
+        body = await response.text()
+        try:
+            data = json.loads(body)
+        except ValueError:
+            # FMP returns plain text for some errors, e.g. symbols not covered by the free plan
+            self.log.warning(f"FMP {name} error (HTTP {response.status}): {body.replace(self.config['fmpKey'], '[API KEY]')[:300]}")
+            return None
+        if isinstance(data, dict) and ("Error Message" in data or "Error" in data):
+            msg = data.get("Error Message") or data.get("Error")
+            self.log.warning(f"FMP {name} error (HTTP {response.status}): {msg}")
+            return None
+        if not isinstance(data, list) or len(data) == 0:
+            self.log.warning(f"FMP {name} data empty or invalid (HTTP {response.status}): {body[:300]}")
+            return None
+        return data
 
     async def _fetch_fmp_data(self, ticker: str) -> Optional[dict]:
         """Fetch stock data from Financial Modeling Prep API."""
@@ -91,31 +124,17 @@ class FinanceBot(Plugin):
             profile_url = f'https://financialmodelingprep.com/stable/profile?symbol={ticker}&apikey={self.config["fmpKey"]}'
             quote_url = f'https://financialmodelingprep.com/stable/quote?symbol={ticker}&apikey={self.config["fmpKey"]}'
             
-            profile_response = await self.http.get(profile_url)
-            profile_data = await profile_response.json()
-            
-            quote_response = await self.http.get(quote_url)
-            quote_data = await quote_response.json()
-
-            # FMP returns arrays, check if we got valid data
-            if not profile_data or not isinstance(profile_data, list) or len(profile_data) == 0:
-                self.log.warning("FMP profile data empty or invalid")
+            # FMP returns arrays on success
+            profile_data = await self._get_fmp_json(profile_url, "profile")
+            if profile_data is None:
                 return None
 
-            if not quote_data or not isinstance(quote_data, list) or len(quote_data) == 0:
-                self.log.warning("FMP quote data empty or invalid")
+            quote_data = await self._get_fmp_json(quote_url, "quote")
+            if quote_data is None:
                 return None
 
             profile = profile_data[0]
             quote = quote_data[0]
-
-            # Check for error messages
-            if isinstance(profile, dict) and 'Error' in profile:
-                self.log.warning(f"FMP error in profile response: {profile.get('Error')}")
-                return None
-            if isinstance(quote, dict) and 'Error' in quote:
-                self.log.warning(f"FMP error in quote response: {quote.get('Error')}")
-                return None
 
             # Extract quote data
             current_price = float(quote.get('price', 0))
@@ -131,7 +150,7 @@ class FinanceBot(Plugin):
             # Extract profile data
             company_name = profile.get('companyName', ticker)
             sector = profile.get('sector', 'N/A')
-            market_cap = float(profile.get('mktCap', 0))
+            market_cap = self._to_float(profile.get('marketCap', profile.get('mktCap')))
             pe_ratio = profile.get('peRatio', 'N/A')
             
             # Handle 52-week high/low - FMP may have range string or separate fields
@@ -167,7 +186,7 @@ class FinanceBot(Plugin):
         except Exception as e:
             self.log.exception(f"FMP exception: {e}")
             return None
-
+        
     def _format_stock_response(self, data: dict, ticker: str) -> str:
         """Format stock data into a pretty message."""
         change = data['change']
@@ -192,14 +211,14 @@ class FinanceBot(Plugin):
         return "<br />".join([
             f"<b>Current data for <a href=\"https://finance.yahoo.com/quote/{ticker}\">\
                     {data['company_name']}</a> ({ticker}):</b>",
-            f"",
+                    f"",
             f"<b>Price:</b> <font color=\"{color}\">${data['current_price']:.2f}, \
                     {arrow}{data['change_percent']}</font> from previous close @ ${data['previous_close']:.2f}",
             f"<b>Open:</b> ${data['open_price']:.2f}",
             f"<b>52 Week High:</b> ${data['high_52w']:.2f}",
             f"<b>52 Week Low:</b> ${data['low_52w']:.2f}",
             f"<b>Sector:</b> {data['sector']}",
-            f"<b>Market Cap:</b> {market_cap_str}",
+                    f"<b>Market Cap:</b> {market_cap_str}",
             f"<b>P/E Ratio:</b> {data['pe_ratio']}"
         ])
 
@@ -226,17 +245,17 @@ class FinanceBot(Plugin):
         # Try each backend sequentially until one succeeds
         stock_data = None
         for backend in backends:
-            self.log.debug(f"Trying backend: {backend}")
+            self.log.info(f"Trying backend {backend} for {tickerUpper}")
             if backend == "alphavantage":
                 stock_data = await self._fetch_alphavantage_data(tickerUpper)
             elif backend == "fmp":
                 stock_data = await self._fetch_fmp_data(tickerUpper)
             
             if stock_data:
-                self.log.debug(f"Successfully fetched data from {backend}")
+                self.log.info(f"Fetched {tickerUpper} from {backend}")
                 break
             else:
-                self.log.debug(f"Backend {backend} failed, trying next...")
+                self.log.info(f"Backend {backend} failed for {tickerUpper}, trying next...")
 
         if not stock_data:
             await evt.respond("No results, double check that you've chosen a real ticker symbol")
