@@ -1,3 +1,5 @@
+> **This project has moved.** Its home is now <https://git.mssj.me/jobmachine/maubot-financebot>. This GitHub repository is a mirror of that one; please go there for the latest code and releases.
+
 a simple maubot module that responds with financial data about stock price or cryptocurrency exchange rate.
 
 To install, please see the [standard maubot plugin installation instructions](https://github.com/maubot/maubot/wiki/Usage#adding-a-plugin)
